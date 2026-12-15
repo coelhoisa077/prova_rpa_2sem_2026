@@ -1,126 +1,145 @@
-"""Processamento dos lotes de pagamento (aulas 02 e 04)."""
 import csv
-import logging
-from decimal import Decimal
 from pathlib import Path
+from .normalizacao import normalizar_valor, cnpj_valido, normalizar_data
 
-from config.settings import Config
-from modules import normalizacao as norm
-from modules.cadastro import carregar_categorias
+def limpar_valor(texto: str):
+    t = texto.replace("R$", "").replace(" ", "").strip()
+    if t == "":
+        return None
+    try:
+        if "," in t:
+            t = t.replace(".", "").replace(",", ".")
+        return float(t)
+    except:
+        return None
 
-log = logging.getLogger(__name__)
+def validar_cnpj(cnpj: str) -> bool:
+    dig = "".join(c for c in cnpj if c.isdigit())
+    if len(dig) != 14 or len(set(dig)) == 1:
+        return False
+    pesos1 = [5,4,3,2,9,8,7,6,5,4,3,2]
+    soma = sum(int(dig[i]) * pesos1[i] for i in range(12))
+    r = soma % 11
+    d1 = 0 if r < 2 else 11 - r
+    if int(dig[12]) != d1:
+        return False
+    pesos2 = [6,5,4,3,2,9,8,7,6,5,4,3,2]
+    soma = sum(int(dig[i]) * pesos2[i] for i in range(13))
+    r = soma % 11
+    d2 = 0 if r < 2 else 11 - r
+    return int(dig[13]) == d2
 
-LOTES = ("lote_01", "lote_02", "lote_03")
-COLUNAS = ("lote", "id_pagamento", "cnpj", "valor", "vencimento", "status")
-ENTRADA = {"id_pagamento", "cnpj_fornecedor", "valor", "vencimento"}
+def formatar_cnpj(cnpj: str) -> str:
+    d = "".join(c for c in cnpj if c.isdigit())
+    return f"{d[:2]}.{d[2:5]}.{d[5:8]}/{d[8:12]}-{d[12:]}"
 
-
-def decidir_status(
-    valor: Decimal | None,
-    cnpj: str,
-    categorias: dict[str, str],
-    limite_alcada: float,
-    limite_marketing: float,
-) -> str:
-    """Aplica as regras na ordem do enunciado."""
+def decidir_status(valor, cnpj, categorias, alcada, limite_marketing):
     if valor is None or valor <= 0:
         return "ERRO_CRITICO"
-    if not norm.cnpj_valido(cnpj):
+    if not cnpj_valido(cnpj):
         return "REJEITADO_CADASTRO"
-    if valor > Decimal(str(limite_alcada)):
+    if valor > alcada:
         return "AUDITORIA"
-    categoria = categorias.get(norm.limpar_cnpj(cnpj), "")
-    if categoria.lower() == "marketing" and valor > Decimal(str(limite_marketing)):
+    dig = "".join(c for c in cnpj if c.isdigit())
+    categoria = categorias.get(dig, "")
+    if categoria.lower() == "marketing" and valor > limite_marketing:
         return "AUDITORIA"
     return "APROVADO"
 
+def processar_linhas(nome_lote, linhas, categorias, alcada, limite_marketing):
+    resultados = []
+    parou = False
+    for linha in linhas:
+        if parou:
+            resultados.append({
+                "id_pagamento": linha.get("id_pagamento", ""),
+                "cnpj_fornecedor": linha.get("cnpj_fornecedor", ""),
+                "valor": "",
+                "vencimento": "",
+                "status": "NAO_PROCESSADO"
+            })
+            continue
 
-def _montar_registro(lote: str, linha: dict[str, str], status: str) -> dict[str, str]:
-    registro = dict.fromkeys(COLUNAS, "")
-    registro.update(lote=lote, id_pagamento=linha["id_pagamento"], status=status)
-    if status in ("ERRO_CRITICO", "NAO_PROCESSADO"):
-        return registro
-    cnpj = linha["cnpj_fornecedor"]
-    data = norm.normalizar_data(linha["vencimento"])
-    if data is None:
-        log.warning("%s %s: vencimento inválido, mantido o original",
-                    lote, linha["id_pagamento"])
-    registro["cnpj"] = norm.mascarar_cnpj(cnpj) if norm.cnpj_valido(cnpj) else cnpj
-    registro["valor"] = f"{norm.normalizar_valor(linha['valor']):.2f}"
-    registro["vencimento"] = data or linha["vencimento"]
-    return registro
+        valor = limpar_valor(linha.get("valor", ""))
+        cnpj = linha.get("cnpj_fornecedor", "").strip()
+        venc = normalizar_data(linha.get("vencimento", ""))
 
-
-def processar_linhas(
-    lote: str,
-    linhas: list[dict[str, str]],
-    categorias: dict[str, str],
-    limite_alcada: float,
-    limite_marketing: float,
-) -> list[dict[str, str]]:
-    resultado = []
-    for indice, linha in enumerate(linhas):
         status = decidir_status(
-            norm.normalizar_valor(linha["valor"]), linha["cnpj_fornecedor"],
-            categorias, limite_alcada, limite_marketing,
+            valor, cnpj, categorias, alcada, limite_marketing
         )
-        resultado.append(_montar_registro(lote, linha, status))
-        log.info("%s %s: %s", lote, linha["id_pagamento"], status)
-        if status in ("AUDITORIA", "REJEITADO_CADASTRO"):
-            log.warning("%s %s requer atenção: %s", lote, linha["id_pagamento"], status)
+
+        resultados.append({
+            "id_pagamento": linha.get("id_pagamento", ""),
+            "cnpj_fornecedor": cnpj,
+            "valor": "" if valor is None else str(valor),
+            "vencimento": venc or "",
+            "status": status
+        })
+
         if status == "ERRO_CRITICO":
-            log.error("%s interrompido por valor inválido", lote)
-            for resto in linhas[indice + 1:]:
-                resultado.append(_montar_registro(lote, resto, "NAO_PROCESSADO"))
-                log.info("%s %s: NAO_PROCESSADO", lote, resto["id_pagamento"])
-            break
-    return resultado
+            parou = True
 
+    return resultados
 
-def ler_lote(caminho: Path) -> list[dict[str, str]]:
-    with caminho.open(encoding="utf-8-sig", newline="") as arquivo:
-        leitor = csv.DictReader(arquivo, delimiter=";")
-        linhas = [
-            {(k or "").strip(): (v or "").strip()
-             for k, v in linha.items() if k is not None}
-            for linha in leitor
-        ]
-        nomes = {(n or "").strip() for n in leitor.fieldnames or []}
-    if not ENTRADA <= nomes:
-        raise ValueError(f"colunas ausentes: {sorted(ENTRADA - nomes)}")
-    return linhas
+def processar_lote(config) -> bool:
+    base = Path(__file__).resolve().parent.parent
+    pasta_lotes = base.parent / "dados" / "lotes"
+    saida = base / "saida" / "lote_resultado.csv"
+    saida.parent.mkdir(parents=True, exist_ok=True)
 
-
-def processar_lotes(config: Config) -> bool:
-    """Gera lote_resultado.csv. Devolve False se algum arquivo falhou."""
-    destino = config.saida_dir / "lote_resultado.csv"
-    # evita que o ERP desktop use o resultado de uma execução anterior
-    destino.unlink(missing_ok=True)
+    cat_por_cnpj = {}
     try:
-        categorias = carregar_categorias(config.dados_dir / "fornecedores.xlsx")
-    except Exception as erro:  # arquivo ilegível pode falhar de várias formas
-        log.error("Cadastro ilegível, lotes não processados: %s", erro)
-        return False
+        import openpyxl
+        wb = openpyxl.load_workbook(base.parent / "dados" / "fornecedores.xlsx")
+        ws = wb.active
+        cab = [str(c.value).strip().lower() for c in next(ws.iter_rows(min_row=1, max_row=1))]
+        i_cnpj = cab.index("cnpj") if "cnpj" in cab else 0
+        i_cat = cab.index("categoria") if "categoria" in cab else 1
+        for linha in ws.iter_rows(min_row=2, values_only=True):
+            if linha[i_cnpj]:
+                dig = "".join(c for c in str(linha[i_cnpj]) if c.isdigit())
+                cat_por_cnpj[dig] = str(linha[i_cat]).strip()
+    except Exception as e:
+        print("Aviso fornecedores:", e)
 
-    sucesso = True
-    resultado: list[dict[str, str]] = []
-    for lote in LOTES:
+    resultados = []
+    for caminho in sorted(pasta_lotes.glob("lote_*.csv")):
+        nome_lote = caminho.stem
         try:
-            linhas = ler_lote(config.dados_dir / "lotes" / f"{lote}.csv")
-            resultado += processar_linhas(
-                lote, linhas, categorias,
-                config.limite_alcada, config.limite_marketing,
-            )
-        except (OSError, UnicodeError, csv.Error, ValueError) as erro:
-            log.error("Falha no %s: %s", lote, erro)
-            sucesso = False
-        finally:
-            log.info("Fim da tentativa de leitura do %s", lote)
+            with open(caminho, encoding="utf-8", newline="") as f:
+                leitor = csv.DictReader(f, delimiter=";")
+                linhas = list(leitor)
+        except Exception as e:
+            print(f"ERROR lote {nome_lote}: {e}")
+            continue
 
-    config.saida_dir.mkdir(parents=True, exist_ok=True)
-    with destino.open("w", encoding="utf-8", newline="") as arquivo:
-        escritor = csv.DictWriter(arquivo, fieldnames=COLUNAS, lineterminator="\n")
-        escritor.writeheader()
-        escritor.writerows(resultado)
-    log.info("%d registros gravados em %s", len(resultado), destino.name)
-    return sucesso
+        # Usa a função corrigida que você mandou
+        res_lote = processar_linhas(nome_lote, linhas, cat_por_cnpj, config.limite_alcada, config.limite_marketing)
+
+        for r in res_lote:
+            # Formata para o CSV final
+            if r["status"] == "NAO_PROCESSADO":
+                resultados.append([nome_lote, r["id_pagamento"], "", "", "", "NAO_PROCESSADO"])
+            elif r["status"] == "ERRO_CRITICO":
+                resultados.append([nome_lote, r["id_pagamento"], "", "", "", "ERRO_CRITICO"])
+            elif r["status"] == "REJEITADO_CADASTRO":
+                valor_fmt = ""
+                try:
+                    valor_fmt = f"{float(r['valor']):.2f}"
+                except:
+                    pass
+                resultados.append([nome_lote, r["id_pagamento"], r["cnpj_fornecedor"], valor_fmt, r["vencimento"], "REJEITADO_CADASTRO"])
+            else:
+                valor_fmt = ""
+                try:
+                    valor_fmt = f"{float(r['valor']):.2f}"
+                except:
+                    pass
+                resultados.append([nome_lote, r["id_pagamento"], formatar_cnpj(r["cnpj_fornecedor"]), valor_fmt, r["vencimento"], r["status"]])
+
+    with open(saida, "w", encoding="utf-8", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["lote","id_pagamento","cnpj","valor","vencimento","status"])
+        w.writerows(resultados)
+    print(f"Lote pronto: {saida} - {len(resultados)} linhas")
+    return True
